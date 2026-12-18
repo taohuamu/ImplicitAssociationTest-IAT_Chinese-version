@@ -163,7 +163,7 @@ with tempfile.TemporaryDirectory() as td:
             rows.append(dict(
                 participant='T001', order='T', layout='std7', block=block,
                 block_kind='combined', pairing=pairing, error_mode='correct',
-                block_trials=20, trial_in_block=i, trial_type='concept_1', stimulus='x',
+                block_trials=len(rts), trial_in_block=i, trial_type='concept_1', stimulus='x',
                 stim_side='left', correct_key='e', first_key='e', first_key_correct=1,
                 rt_first='%.4f' % (ms / 1000.0), rt_correct='%.4f' % (ms / 1000.0),
                 n_errors=0, timed_out=0, timestamp='2026-11-22T10:00:00'))
@@ -177,14 +177,53 @@ with tempfile.TemporaryDirectory() as td:
     args = argparse.Namespace(error_rate_exclude=None, delete_below_400=False, penalty=None)
     got = S.score_participant('T001', S.load_rows([p]), S.load_options(args))
     d = got.get('D1') if isinstance(got, dict) else None
-    check('D1 = 1.7748', d is not None and abs(float(d) - 1.7748) < 5e-5, d)
+    check('D1 = 1.7748 且未误剔除', d is not None and abs(float(d) - 1.7748) < 5e-5 and got.get('exclude') == 'NO', (d, got.get('exclude')))
 
-print('8) 配置校验覆盖跨类重词与配对描述')
+print('8) 配置校验覆盖跨类重词、非法 window/keys/exemplars、占位符一致性与 B7 零次词检出')
 cfg_dup = copy.deepcopy(cfg)
 cfg_dup['attributes'][0]['exemplars'][0] = cfg_dup['concepts'][0]['exemplars'][0]
 check('跨类别重复刺激词被 validate 拦截', bool(R.validate(cfg_dup)))
 ta, tb = R.pairing_description(cfg)
 check('默认配置任务 A（D>0）语义正确', ta == '花+积极 / 虫+消极' and tb == '花+消极 / 虫+积极', (ta, tb))
+
+cfg_pnone = copy.deepcopy(cfg)
+cfg_pnone['experiment']['layout'] = 'pilot2'
+cfg_pnone['experiment']['pilot_reps'] = None
+check('pilot2 + pilot_reps: null 不崩溃且按默认 2 次生效', not R.validate(cfg_pnone))
+
+cfg_str_ex = copy.deepcopy(cfg)
+cfg_str_ex['concepts'][0]['exemplars'] = '玫瑰'
+check('exemplars 误写为字符串被拦截', bool(R.validate(cfg_str_ex)))
+
+cfg_bad_win = copy.deepcopy(cfg)
+cfg_bad_win['window']['background'] = '#ZZZZZZ'
+cfg_bad_win['window']['size'] = [1920]
+check('非法 window.background 与 window.size 被拦截', len(R.validate(cfg_bad_win)) >= 2)
+
+cfg_bad_key = copy.deepcopy(cfg)
+cfg_bad_key['keys']['left'] = ' '
+check('空格按键被 validate 拦截', bool(R.validate(cfg_bad_key)))
+
+cfg_bad_consent = copy.deepcopy(cfg)
+cfg_bad_consent['instructions']['consent'] = '同意 {SECTION}'
+check('consent 使用不支持的 {SECTION} 占位符被 validate 拦截', bool(R.validate(cfg_bad_consent)))
+
+cfg_w16 = copy.deepcopy(cfg)
+for gi, grp in enumerate((cfg_w16['concepts'], cfg_w16['attributes'])):
+    for ci, item in enumerate(grp):
+        item['exemplars'] = ['w%d%d_%d' % (gi, ci, k) for k in range(16)]
+bl_w16 = R.build_blocks(cfg_w16, 'T', random.Random(0))
+bp_w16 = dict((code, (lvl, msg)) for code, lvl, msg in R.check_best_practices(cfg_w16, bl_w16))
+check('词数超联合试次数时 B7 不误报完全等频', bp_w16['B7'][0] != 'OK', bp_w16['B7'])
+
+cfg_nan = copy.deepcopy(cfg)
+cfg_nan['timing']['stim_delay'] = float('nan')
+cfg_nan['scoring']['rt_max'] = float('inf')
+check('NaN/Inf 数值被 validate 拦截', len(R.validate(cfg_nan)) >= 2)
+
+cfg_bad_sec = copy.deepcopy(cfg)
+cfg_bad_sec['experiment'] = 'std7'
+check('顶层段落误写为标量不抛异常且返回错误', bool(R.validate(cfg_bad_sec)))
 
 print()
 if fail:

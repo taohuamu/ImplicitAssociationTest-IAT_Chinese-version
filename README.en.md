@@ -38,9 +38,11 @@ config JSON snapshot for methods reporting (C1), and makes no network requests.
   sans-serif (`#FFFFFF`) at the top corners; attribute labels & exemplars appear in high-contrast
   bright yellow bold KaiTi (`#FFE047`) at the bottom corners (`label_layout: split`, frameless and
   clutter-free; classic stacked `label_layout: top` also available).
-- **Brief flicker-free 250 ms ITI (B4) & accurate timing**: Category labels stay continuously lit
-  within each block; stimulus onset is recorded from `win.flip()` with half-frame ITI anticipation;
-  keypress times come from `event.getKeys(timeStamped=clock)`; pre-onset keypresses are discarded.
+- **Brief flicker-free 250 ms ITI (B4) & ~1 ms RT precision**: Category labels stay continuously lit
+  within each block; stimulus onset comes from `win.flip()` (aligned with 1.5-frame ITI anticipation
+  and pre-warmed CJK glyphs); post-onset responses are polled at ~1 kHz via `event.getKeys(timeStamped=True)`
+  on `monotonicClock` without redundant frame flips (eliminating 16.7 ms 60 Hz frame quantization), and
+  all pre-onset keypresses are discarded.
 - **Built-in error penalty (Appendix A/B)**: Default `correct` mode displays a vivid red `X` and
   records latency to the correct response; optional `advance` mode supports computed penalties
   (`600` ms or `2sd`).

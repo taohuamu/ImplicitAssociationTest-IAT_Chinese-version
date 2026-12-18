@@ -214,6 +214,60 @@ with tempfile.TemporaryDirectory() as td:
           cp.returncode == 1 and not os.path.exists(os.path.join(td, 'processed.csv')),
           (cp.returncode, cp.stdout))
 
+print('13) score.py 容错：不存在的 --config 显式报错 & GBK 编码 CSV 安全跳过不崩溃')
+with tempfile.TemporaryDirectory() as td:
+    cp_no_cfg = subprocess.run(
+        [sys.executable, os.path.join(BASE, 'score.py'),
+         '--config', os.path.join(td, 'missing.yaml'), '--data', td],
+        capture_output=True, text=True, encoding='utf-8', errors='replace')
+    check('指定不存在的 --config 返回非零退出码并提示找不到配置文件',
+          cp_no_cfg.returncode != 0 and '找不到' in (cp_no_cfg.stderr + cp_no_cfg.stdout),
+          (cp_no_cfg.returncode, cp_no_cfg.stderr))
+
+    gbk_p = os.path.join(td, 'excel_gbk.csv')
+    with open(gbk_p, 'wb') as f:
+        f.write('被试,数值\n张三,1\n'.encode('gbk'))
+    cp_gbk = subprocess.run(
+        [sys.executable, os.path.join(BASE, 'score.py'), '--data', td],
+        capture_output=True, text=True, encoding='utf-8', errors='replace')
+    check('目录中混入 GBK 编码 CSV 时优雅跳过不抛 Traceback',
+          cp_gbk.returncode == 1 and 'Traceback' not in (cp_gbk.stderr + cp_gbk.stdout)
+          and '跳过' in cp_gbk.stdout,
+          (cp_gbk.returncode, cp_gbk.stdout, cp_gbk.stderr))
+
+    nan_cfg = os.path.join(td, 'nan_cfg.yaml')
+    with open(nan_cfg, 'w', encoding='utf-8') as f:
+        f.write('scoring:\n  rt_max: .nan\n')
+    try:
+        S.load_options(argparse.Namespace(
+            config=nan_cfg, error_rate_exclude=None, delete_below_400=False, penalty=None))
+        nan_rejected = False
+    except ValueError:
+        nan_rejected = True
+    check('score.py 拦截配置文件中的 NaN 参数', nan_rejected)
+
+print('14) Esc 中途中止的未完成数据自动标记剔除（C1）')
+rows_abort_b6 = (
+    rows_block(3, 'compatible', [650] * 20, size=20) +
+    rows_block(4, 'compatible', [650] * 40, size=40) +
+    rows_block(6, 'incompatible', [900] * 10, size=20)
+)
+r_ab6 = score(rows_abort_b6)
+check('区块 6 中途退出被标记 exclude=YES',
+      r_ab6['exclude'] == 'YES' and '未完成' in r_ab6['exclude_reason'],
+      (r_ab6['exclude'], r_ab6['exclude_reason']))
+
+rows_abort_b7 = (
+    rows_block(3, 'compatible', [650] * 20, size=20) +
+    rows_block(4, 'compatible', [650] * 40, size=40) +
+    rows_block(6, 'incompatible', [900] * 20, size=20) +
+    rows_block(7, 'incompatible', [900] * 12, size=40)
+)
+r_ab7 = score(rows_abort_b7)
+check('区块 7 未跑满（12/40）被标记 exclude=YES',
+      r_ab7['exclude'] == 'YES' and '12/40' in r_ab7['exclude_reason'],
+      (r_ab7['exclude'], r_ab7['exclude_reason']))
+
 print()
 if fail:
     print('未通过 %d 项：%s' % (len(fail), fail))
