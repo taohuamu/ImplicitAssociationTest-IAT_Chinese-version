@@ -20,11 +20,13 @@ import argparse
 import csv
 import datetime as _dt
 import json
+import math
 import os
 import platform
 import random
 import re
 import sys
+import time
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -203,7 +205,8 @@ def get_layout_specs(cfg):
     exp = cfg.get('experiment') or {}
     layout = exp.get('layout', DEFAULT_LAYOUT)
     if layout == 'pilot2':
-        reps = int(exp.get('pilot_reps', 2))
+        raw_reps = exp.get('pilot_reps')
+        reps = 2 if raw_reps is None else int(raw_reps)
         concepts = cfg.get('concepts') or []
         attributes = cfg.get('attributes') or []
         n_c1 = len((concepts[0].get('exemplars') or [])) * reps if len(concepts) >= 1 else 0
@@ -225,11 +228,14 @@ def get_layout_specs(cfg):
 def parse_color(val):
     """把 #RGB / #RRGGBB / 颜色名 / [-1,1] 三元组统一转为 PsychoPy rgb 参数。"""
     if isinstance(val, (list, tuple)):
-        if len(val) != 3:
+        if len(val) != 3 or any(isinstance(x, bool) for x in val):
             raise ValueError("颜色列表必须正好 3 个数值，当前为 %r" % (val,))
-        nums = [float(x) for x in val]
-        if any(x < -1.0 or x > 1.0 for x in nums):
-            raise ValueError("PsychoPy rgb 三元组每个分量必须在 [-1, 1] 内，当前为 %r" % (val,))
+        try:
+            nums = [float(x) for x in val]
+        except (TypeError, ValueError):
+            raise ValueError("颜色列表必须正好 3 个数值，当前为 %r" % (val,))
+        if any(not math.isfinite(x) or x < -1.0 or x > 1.0 for x in nums):
+            raise ValueError("PsychoPy rgb 三元组每个分量必须是 [-1, 1] 内的有限数值，当前为 %r" % (val,))
         return nums
     if isinstance(val, str):
         s = val.strip()
@@ -336,8 +342,14 @@ def load_config(path):
     if not os.path.exists(path):
         sys.exit("找不到配置文件：%s" % path)
     # utf-8-sig 兼容两种情况：记事本保存时可能加上 BOM，也可能不加
-    with open(path, 'r', encoding='utf-8-sig') as f:
-        cfg = yaml.safe_load(f)
+    try:
+        with open(path, 'r', encoding='utf-8-sig') as f:
+            cfg = yaml.safe_load(f)
+    except yaml.YAMLError as e:
+        mark = getattr(e, 'problem_mark', None)
+        loc = "（第 %d 行第 %d 列附近）" % (mark.line + 1, mark.column + 1) if mark else ""
+        sys.exit("配置文件 YAML 语法错误%s：%s\n请检查缩进、冒号后的空格以及方括号/引号是否配对。"
+                 % (loc, getattr(e, 'problem', str(e))))
     if not isinstance(cfg, dict):
         sys.exit("配置文件格式错误：顶层应当是一个映射（key: value）。")
     return cfg
@@ -366,9 +378,36 @@ def pairing_description(cfg):
     return task_a, task_b
 
 
+def _to_finite_float(val):
+    """转为有限浮点数；布尔值、NaN、Inf 或不可转换对象均抛出 ValueError。"""
+    if isinstance(val, bool) or val is None:
+        raise ValueError("不是数字")
+    fv = float(val)
+    if not math.isfinite(fv):
+        raise ValueError("必须是有限数字")
+    return fv
+
+
 def validate(cfg):
     """返回错误列表；空列表表示配置可用。"""
     errs = []
+
+    if not isinstance(cfg, dict):
+        return ["配置文件顶层必须是一个映射（key: value）"]
+
+    # 顶层段落结构校验，防止 YAML 缩进错误导致后续抛 AttributeError / TypeError
+    dict_sections = ('experiment', 'window', 'keys', 'instructions',
+                     'timing', 'style', 'scoring', 'error_handling')
+    for sec in dict_sections:
+        val = cfg.get(sec)
+        if val is not None and not isinstance(val, dict):
+            errs.append("%s 必须是一个映射（key: value），当前为 %s" % (sec, type(val).__name__))
+    for sec in ('concepts', 'attributes'):
+        val = cfg.get(sec)
+        if val is not None and not isinstance(val, list):
+            errs.append("%s 必须是一个列表（每项以 - 开头），当前为 %s" % (sec, type(val).__name__))
+    if errs:
+        return errs
 
     exp = cfg.get('experiment') or {}
     layout = exp.get('layout', DEFAULT_LAYOUT)
@@ -377,21 +416,51 @@ def validate(cfg):
                     % (' / '.join(VALID_LAYOUTS), layout))
 
     if 'pilot_reps' in exp and exp['pilot_reps'] is not None:
+        raw_reps = exp['pilot_reps']
         try:
-            reps = int(exp['pilot_reps'])
-            if reps < 1:
-                errs.append("experiment.pilot_reps 必须为正整数（>= 1），当前为 %r" % exp['pilot_reps'])
+            fv = _to_finite_float(raw_reps)
+            reps = int(fv)
+            if reps < 1 or fv != reps:
+                errs.append("experiment.pilot_reps 必须为正整数（>= 1），当前为 %r" % raw_reps)
         except (TypeError, ValueError):
-            errs.append("experiment.pilot_reps 必须为正整数，当前为 %r" % exp['pilot_reps'])
+            errs.append("experiment.pilot_reps 必须为正整数，当前为 %r" % raw_reps)
+
+    win_cfg = cfg.get('window') or {}
+    if 'background' in win_cfg and win_cfg['background'] is not None:
+        try:
+            parse_color(win_cfg['background'])
+        except ValueError as e:
+            errs.append("window.background 无效：%s" % e)
+    if 'size' in win_cfg and win_cfg['size'] is not None:
+        sz = win_cfg['size']
+        if not isinstance(sz, (list, tuple)) or len(sz) != 2:
+            errs.append("window.size 必须是包含 2 个正整数的列表（如 [1366, 768]），当前为 %r" % (sz,))
+        else:
+            try:
+                fw, fh = _to_finite_float(sz[0]), _to_finite_float(sz[1])
+                w_px, h_px = int(fw), int(fh)
+                if w_px <= 0 or h_px <= 0 or fw != w_px or fh != h_px:
+                    errs.append("window.size 宽高必须为正整数，当前为 %r" % (sz,))
+            except (TypeError, ValueError):
+                errs.append("window.size 必须是整数列表，当前为 %r" % (sz,))
+    if 'screen' in win_cfg and win_cfg['screen'] is not None:
+        sc = win_cfg['screen']
+        try:
+            fsc = _to_finite_float(sc)
+            isc = int(fsc)
+            if isc < 0 or fsc != isc:
+                errs.append("window.screen 必须是非负整数，当前为 %r" % sc)
+        except (TypeError, ValueError):
+            errs.append("window.screen 必须是非负整数，当前为 %r" % sc)
 
     keys = cfg.get('keys') or {}
     kl, kr = keys.get('left'), keys.get('right')
-    if not kl or not kr:
+    if kl is None or kr is None or str(kl).strip() == '' or str(kr).strip() == '':
         errs.append("keys.left 与 keys.right 都必须填写")
     elif str(kl).lower() == str(kr).lower():
         errs.append("keys.left 与 keys.right 不能是同一个键（当前都是 %r）" % kl)
-    elif len(str(kl)) != 1 or len(str(kr)) != 1:
-        errs.append("keys.left / keys.right 必须是单个字符（如 e、i、f、j）")
+    elif not re.fullmatch(r'[A-Za-z0-9]', str(kl)) or not re.fullmatch(r'[A-Za-z0-9]', str(kr)):
+        errs.append("keys.left / keys.right 必须是单个英文字母或数字（如 e、i、f、j），当前为 %r / %r" % (kl, kr))
 
     concepts = cfg.get('concepts') or []
     attributes = cfg.get('attributes') or []
@@ -405,16 +474,19 @@ def validate(cfg):
     for group_name, group in (('concepts', concepts), ('attributes', attributes)):
         for i, item in enumerate(group):
             tag = "%s[%d]" % (group_name, i)
+            if not isinstance(item, dict):
+                errs.append("%s 格式错误，必须包含 name / side / exemplars" % tag)
+                continue
             if not item.get('name'):
                 errs.append("%s 缺少 name" % tag)
             if item.get('side') not in SIDES:
                 errs.append("%s.side 必须是 left 或 right，当前为 %r" % (tag, item.get('side')))
-            ex = item.get('exemplars') or []
-            if not ex:
-                errs.append("%s.exemplars 不能为空" % tag)
+            ex = item.get('exemplars')
+            if not isinstance(ex, list) or not ex:
+                errs.append("%s.exemplars 必须是非空词语列表（如 [词1, 词2, ...]）" % tag)
             elif len(set(map(str, ex))) != len(ex):
                 errs.append("%s.exemplars 有重复词语" % tag)
-            elif any(str(w).strip() == '' for w in ex):
+            elif any(w is None or str(w).strip() == '' for w in ex):
                 errs.append("%s.exemplars 里存在空字符串" % tag)
 
     if errs:
@@ -457,23 +529,28 @@ def validate(cfg):
         tpl = instr.get(key)
         if not isinstance(tpl, str):
             continue
+        if key in ('consent', 'thanks'):
+            sample_vars = dict(L='左侧', R='右侧', KEY_L='E', KEY_R='I')
+            allowed_hint = "{L} {R} {KEY_L} {KEY_R}"
+        else:
+            sample_vars = dict(L='左', R='右', KEY_L='E', KEY_R='I',
+                               ERROR_RULE='按错了不用改。', COMMON='正文', SECTION='一')
+            allowed_hint = "{L} {R} {KEY_L} {KEY_R} {ERROR_RULE} {COMMON} {SECTION}"
         try:
-            tpl.format(L='左', R='右', KEY_L='E', KEY_R='I',
-                       ERROR_RULE='按错了不用改。', COMMON='正文', SECTION='一')
+            tpl.format(**sample_vars)
         except (KeyError, IndexError, ValueError) as e:
             errs.append(
-                "instructions.%s 里的花括号有问题（%s）。可用的占位符只有 "
-                "{L} {R} {KEY_L} {KEY_R} {ERROR_RULE} {COMMON} {SECTION}；"
-                "正文里要显示花括号请写成 {{ }}。" % (key, e))
+                "instructions.%s 里的花括号有问题（%s）。可用的占位符只有 %s；"
+                "正文里要显示花括号请写成 {{ }}。" % (key, e, allowed_hint))
 
     timing = cfg.get('timing') or {}
     for key, minval in (('stim_delay', 0.0), ('rt_timeout', 0.0),
                         ('consent_min_time', 0.0), ('instruction_min_time', 0.0)):
         val = timing.get(key, 0)
         try:
-            val = float(val)
+            val = _to_finite_float(val)
         except (TypeError, ValueError):
-            errs.append("timing.%s 必须是数字，当前为 %r" % (key, val))
+            errs.append("timing.%s 必须是有限数字，当前为 %r" % (key, val))
             continue
         if val < minval:
             errs.append("timing.%s 不能小于 %g，当前为 %g" % (key, minval, val))
@@ -494,24 +571,46 @@ def validate(cfg):
     for hk in ('label_height', 'stim_height', 'error_height'):
         if hk in style and style[hk] is not None:
             try:
-                hv = float(style[hk])
+                hv = _to_finite_float(style[hk])
                 if hv <= 0:
                     errs.append("style.%s 必须大于 0，当前为 %r" % (hk, style[hk]))
             except (TypeError, ValueError):
-                errs.append("style.%s 必须是数字，当前为 %r" % (hk, style[hk]))
+                errs.append("style.%s 必须是有限数字，当前为 %r" % (hk, style[hk]))
 
     # 计分参数校验（附录 B）
     scoring = cfg.get('scoring') or {}
+    for sk, lo, hi, allow_none in (
+        ('rt_max', 1.0, None, False),
+        ('fast_rt', 0.0, None, False),
+        ('fast_pct_limit', 0.0, 1.0, False),
+        ('error_rate_exclude', 0.0, 1.0, True),
+        ('high_error_flag', 0.0, 1.0, True),
+    ):
+        if sk not in scoring:
+            continue
+        sv = scoring[sk]
+        if sv is None:
+            if not allow_none:
+                errs.append("scoring.%s 必须是有限数字，当前为 None" % sk)
+            continue
+        try:
+            fv = _to_finite_float(sv)
+        except (TypeError, ValueError):
+            errs.append("scoring.%s 必须是有限数字，当前为 %r" % (sk, sv))
+            continue
+        if fv < lo or (hi is not None and fv > hi):
+            rng_txt = "[%g, %g]" % (lo, hi) if hi is not None else ">= %g" % lo
+            errs.append("scoring.%s 超出合理范围（应为 %s），当前为 %r" % (sk, rng_txt, sv))
     if 'error_penalty' in scoring and scoring['error_penalty'] is not None:
         ep = scoring['error_penalty']
         if isinstance(ep, str) and ep.strip().lower() == '2sd':
             pass
         else:
             try:
-                if float(ep) < 0:
+                if _to_finite_float(ep) < 0:
                     errs.append("scoring.error_penalty 不能为负数，当前为 %r" % ep)
             except (TypeError, ValueError):
-                errs.append("scoring.error_penalty 必须是数字（如 600）或 \"2sd\"，当前为 %r" % ep)
+                errs.append("scoring.error_penalty 必须是有限数字（如 600）或 \"2sd\"，当前为 %r" % ep)
 
     eh = cfg.get('error_handling') or {}
     valid_blocks = {b['no'] for b in specs}
@@ -921,30 +1020,33 @@ def check_best_practices(cfg, blocks):
         else:
             report.append(('B3/B8', 'WARN', "联合区块交替=%s、四试次均衡=%s、最长同键连续=%d" % (alt_ok, quartet_ok, worst_run)))
 
-    # B7: 逐区块 & 跨联合任务（配对 A / 配对 B）样例等频检查
+    # B7: 逐区块 & 跨联合任务（配对 A / 配对 B）样例等频检查（含 0 次出现样例）
     block_bal_ok = True
     for b in blocks:
-        by_type_cnt = {}
+        present_types = {t['type'] for t in b['trials']}
+        by_type_cnt = {tt: {w: 0 for w in _exemplars_of(cfg, tt)} for tt in present_types}
         for t in b['trials']:
-            by_type_cnt.setdefault(t['type'], {})
             by_type_cnt[t['type']][t['word']] = by_type_cnt[t['type']].get(t['word'], 0) + 1
         for d in by_type_cnt.values():
-            if max(d.values()) - min(d.values()) > 1:
+            if d and max(d.values()) - min(d.values()) > 1:
                 block_bal_ok = False
     task_exact_ok = True
     if comb_blocks:
         for pair_name in ('compatible', 'incompatible'):
-            by_type_cnt = {}
-            for b in comb_blocks:
-                if b['pairing'] != pair_name:
-                    continue
+            pair_blocks = [b for b in comb_blocks if b['pairing'] == pair_name]
+            if not pair_blocks:
+                continue
+            by_type_cnt = {tt: {w: 0 for w in _exemplars_of(cfg, tt)}
+                           for tt in (T_CONCEPT_1, T_CONCEPT_2, T_ATTR_1, T_ATTR_2)}
+            for b in pair_blocks:
                 for t in b['trials']:
-                    by_type_cnt.setdefault(t['type'], {})
                     by_type_cnt[t['type']][t['word']] = by_type_cnt[t['type']].get(t['word'], 0) + 1
             for d in by_type_cnt.values():
                 if d and max(d.values()) != min(d.values()):
                     task_exact_ok = False
-    if block_bal_ok and (not comb_blocks or task_exact_ok):
+    if block_bal_ok and not comb_blocks:
+        report.append(('B7', 'OK', "所有区块内各词频次差 <= 1"))
+    elif block_bal_ok and task_exact_ok:
         report.append(('B7', 'OK', "所有区块内各词频次差 <= 1，且联合任务内各词呈现次数完全相等"))
     elif block_bal_ok:
         report.append(('B7', 'INFO', "所有区块内各词频次差 <= 1（若需联合任务内严格等频，4词/类可选 std7_4item，6词/类可选 std7_6item）"))
@@ -1079,19 +1181,31 @@ def _save_snapshot(path, payload):
         json.dump(payload, f, ensure_ascii=False, indent=2)
 
 
+def _win_high_res_timer(enable):
+    """Windows 下申请/释放 1ms 系统定时器精度，确保 Python 3.10–3.12 均保持 ~1ms 按键轮询。"""
+    if not sys.platform.startswith('win'):
+        return False
+    try:
+        import ctypes
+        fn = ctypes.windll.winmm.timeBeginPeriod if enable else ctypes.windll.winmm.timeEndPeriod
+        return fn(1) == 0
+    except Exception:
+        return False
+
+
 def run_experiment(cfg, code, order, seed, attr_side=None, flip_attr=False,
                    experimenter='', session=1, prior_iat=''):
     try:
         # 注意：这里不导入 gui。实验本身不需要图形工具包，
         # 少了 Qt/wx 也不该让施测起不来（gui 只在询问编号时用，且那边有回退）。
         import psychopy
-        from psychopy import core, event, visual
+        from psychopy import core, event, logging as _pp_logging, visual
     except ImportError:
         sys.exit("没有找到 PsychoPy。\n"
                  "请用 PsychoPy 官方独立版运行本脚本，或执行：\n"
                  "    python -m pip install psychopy")
 
-    exp = cfg['experiment']
+    exp = cfg.get('experiment') or {}
     layout = exp.get('layout', DEFAULT_LAYOUT)
     win_cfg = cfg.get('window') or {}
     keys = cfg['keys']
@@ -1124,11 +1238,21 @@ def run_experiment(cfg, code, order, seed, attr_side=None, flip_attr=False,
     win_closed = False
     measured_hz = _measure_frame_rate(win)
     actual_win_size = [int(win.size[0]), int(win.size[1])]
-    # 半帧提前量：使刺激词翻转落在最接近标称 stim_delay（250ms）的刷新帧边界上
+    # 1.5 帧提前量：ITI 循环退出后还需经历一次呈现刺激的 win.flip()（1 帧），
+    # 提前 1.5 帧跳出可使刺激上屏时刻居中落在标称 stim_delay（250 ms）±0.5 帧内
     if measured_hz and 30.0 <= measured_hz <= 360.0:
-        iti_trigger = max(0.0, stim_delay - 0.5 / measured_hz)
+        iti_trigger = max(0.0, stim_delay - 1.5 / measured_hz)
     else:
         iti_trigger = stim_delay
+
+    # 将 win.flip() 返回时钟（logging.defaultClock）与按键时间戳时钟（core.monotonicClock）对齐
+    try:
+        _flip_to_mono = (_pp_logging.defaultClock.getLastResetTime()
+                         - core.monotonicClock.getLastResetTime())
+    except Exception:
+        _flip_to_mono = 0.0
+
+    _high_res_timer_on = _win_high_res_timer(True)
 
     def text(msg, height=0.05, color='white', pos=(0, 0), wrap=1.6, font_name=None, bold=False):
         return visual.TextStim(
@@ -1160,10 +1284,18 @@ def run_experiment(cfg, code, order, seed, attr_side=None, flip_attr=False,
             win.flip()
 
     data_dir = os.path.join(BASE_DIR, 'data')
-    os.makedirs(data_dir, exist_ok=True)
     stamp = _dt.datetime.now()
     sess_tag = '_S%d' % session if int(session) != 1 else ''
     stem = os.path.join(data_dir, "%s%s_%s" % (code, sess_tag, stamp.strftime('%Y%m%d_%H%M%S')))
+
+    fields = [
+        'participant', 'order', 'layout', 'block', 'block_kind', 'pairing',
+        'error_mode', 'block_trials', 'trial_in_block', 'trial_type', 'stimulus',
+        'stim_side', 'correct_key', 'first_key', 'first_key_correct',
+        'rt_first', 'rt_correct', 'n_errors', 'timed_out', 'timestamp',
+        'attr_side', 'concept_init_side', 'cb_cell', 'session',
+        'experimenter', 'prior_iat', 'block_pause_sec',
+    ]
 
     snapshot = dict(
         participant=code,
@@ -1192,6 +1324,7 @@ def run_experiment(cfg, code, order, seed, attr_side=None, flip_attr=False,
             window_size_px=actual_win_size,
             fullscreen=bool(win_cfg.get('fullscreen', True)),
             measured_refresh_hz=measured_hz,
+            rt_clock='psychopy.core.monotonicClock (win.flip onset + ~1kHz event poll)',
             resolved_style=dict(
                 label_layout=style['label_layout'],
                 show_key_hints=style['show_key_hints'],
@@ -1211,17 +1344,21 @@ def run_experiment(cfg, code, order, seed, attr_side=None, flip_attr=False,
         ),
         config=cfg,
     )
-    _save_snapshot(stem + '.json', snapshot)
-
-    fields = [
-        'participant', 'order', 'layout', 'block', 'block_kind', 'pairing',
-        'error_mode', 'block_trials', 'trial_in_block', 'trial_type', 'stimulus',
-        'stim_side', 'correct_key', 'first_key', 'first_key_correct',
-        'rt_first', 'rt_correct', 'n_errors', 'timed_out', 'timestamp',
-        'attr_side', 'concept_init_side', 'cb_cell', 'session',
-        'experimenter', 'prior_iat', 'block_pause_sec',
-    ]
-    fh = open(stem + '.csv', 'w', encoding='utf-8-sig', newline='')
+    try:
+        os.makedirs(data_dir, exist_ok=True)
+        _save_snapshot(stem + '.json', snapshot)
+        fh = open(stem + '.csv', 'w', encoding='utf-8-sig', newline='')
+    except Exception:
+        if _high_res_timer_on:
+            _win_high_res_timer(False)
+            _high_res_timer_on = False
+        if not win_closed:
+            try:
+                win.close()
+                win_closed = True
+            except Exception:
+                pass
+        raise
     writer = csv.DictWriter(fh, fieldnames=fields)
     writer.writeheader()
     fh.flush()
@@ -1268,6 +1405,21 @@ def run_experiment(cfg, code, order, seed, attr_side=None, flip_attr=False,
         err_y = -0.34 if style['label_layout'] == 'split' else -0.42
         mark = text("X", height=style['error_height'],
                     color=style['error_rgb'], pos=(0, err_y), bold=True)
+
+        # 预热全部目标词与属性词字形纹理（绘制到未翻转的后台缓冲再清屏），
+        # 避免施测途中首次栅格化生僻字/楷体字形造成 ~100 ms 的 ITI 抖动
+        for _w in sorted({w for b in blocks for t in b['trials']
+                          if t['type'] in (T_CONCEPT_1, T_CONCEPT_2) for w in (t['word'],)}):
+            stim_concept.text = _w
+            stim_concept.draw()
+        for _w in sorted({w for b in blocks for t in b['trials']
+                          if t['type'] in (T_ATTR_1, T_ATTR_2) for w in (t['word'],)}):
+            stim_attr.text = _w
+            stim_attr.draw()
+        mark.draw()
+        stim_concept.text = ""
+        stim_attr.text = ""
+        win.clearBuffer()
 
         CARD_FILL = parse_color('#131720')
         CONCEPT_BORDER = parse_color('#424A59')
@@ -1341,14 +1493,14 @@ def run_experiment(cfg, code, order, seed, attr_side=None, flip_attr=False,
             at_y = 0.53 if combined else 0.79
             if style['show_frames']:
                 if combined:
-                    items.append(make_card((lx, 0.68), 0.46, 0.46, CONCEPT_BORDER))
-                    items.append(make_card((rx, 0.68), 0.46, 0.46, CONCEPT_BORDER))
+                    items.append(make_card((lx, 0.70), 0.46, 0.48, CONCEPT_BORDER))
+                    items.append(make_card((rx, 0.70), 0.46, 0.48, CONCEPT_BORDER))
                 else:
                     bdr = CONCEPT_BORDER if show_c else ATTR_BORDER
                     items.append(make_card((lx, 0.81), 0.46, 0.24, bdr))
                     items.append(make_card((rx, 0.81), 0.46, 0.24, bdr))
             if style['show_key_hints']:
-                ky = 0.90 if combined else 0.895
+                ky = 0.89 if combined else 0.895
                 items.append(text(key_l_txt, height=0.038, color=KEY_HINT_COLOR, pos=(lx, ky)))
                 items.append(text(key_r_txt, height=0.038, color=KEY_HINT_COLOR, pos=(rx, ky)))
             if show_c:
@@ -1418,13 +1570,13 @@ def run_experiment(cfg, code, order, seed, attr_side=None, flip_attr=False,
             pause_sec_r = round(pause_sec, 3)
             snapshot['block_pauses_sec'][str(no)] = pause_sec_r
 
-            # 整个区块内类别卡片持续常亮，消除试次间闪烁（推荐 B4）
+            # 整个区块内类别标签持续常亮，消除试次间闪烁（推荐 B4）
             stim_concept.setAutoDraw(False)
             stim_attr.setAutoDraw(False)
             mark.setAutoDraw(False)
-            win.flip()
-            clock = core.Clock()
-            event.clearEvents()
+            t_clear = win.flip()
+            iti_start = (t_clear + _flip_to_mono) if t_clear is not None else core.getTime()
+            event.clearEvents('keyboard')
 
             # ---------------- 逐试次 ----------------
             for i, trial in enumerate(block['trials'], start=1):
@@ -1433,46 +1585,58 @@ def run_experiment(cfg, code, order, seed, attr_side=None, flip_attr=False,
                 stim.text = trial['word']
                 correct_key = kl if trial['side'] == 'left' else kr
 
-                onset = {'t': None}
-                try:
-                    _to_clock = (core.monotonicClock.getLastResetTime()
-                                 - clock.getLastResetTime())
-                    _use_flip_time = True
-                except Exception:
-                    _to_clock = 0.0
-                    _use_flip_time = False
+                # 1) 等待 ITI 到期（VSync 锁相等待，期间持续响应 Esc 并丢弃刺激前按键）
+                while True:
+                    if 'escape' in event.getKeys(keyList=['escape']):
+                        raise SystemExit("被试中止（Esc）")
+                    if (core.getTime() - iti_start) >= iti_trigger:
+                        break
+                    win.flip()
+
+                # 2) 在垂直同步边界呈现刺激，并记录显卡真实翻转时刻（与按键同属 monotonicClock）
+                event.clearEvents('keyboard')
+                stim.setAutoDraw(True)
+                t_abs = win.flip()
+                onset_t = (t_abs + _flip_to_mono) if t_abs is not None else core.getTime()
+                # 立即排空在最终翻帧等待 VSync 期间（刺激真正上屏前）进入队列的提前按键，
+                # 避免被下一帧误记为 ~0.1 ms 的虚假反应时；仍即时响应 Esc。
+                if 'escape' in event.getKeys(keyList=['escape']):
+                    raise SystemExit("被试中止（Esc）")
+                event.clearEvents('keyboard')
 
                 first_key = None
                 rt_first = None
                 rt_correct = None
                 n_err = 0
                 mark_on = False
+                mark_drawn = False
                 timed_out = 0
                 done = False
 
+                # 3) 高频（~1 kHz）轮询按键并取事件时间戳；不做无意义的逐帧 win.flip()，
+                #    彻底消除 60 Hz 显示器上高达 16.7 ms 的翻帧量化误差，仅在需要亮红 X 时翻转一次
                 while not done:
-                    # 1) 先取按键。timeStamped 用的是事件时间，不是轮询时刻
                     for item in event.getKeys(keyList=[kl, kr, 'escape'],
-                                              timeStamped=clock):
+                                              timeStamped=True):
                         if isinstance(item, str):
-                            k, kt = item, clock.getTime()
+                            k, kt = item, core.getTime()
                         else:
                             k = item[0]
                             kt = item[-1]
                             if not isinstance(kt, (int, float)):
-                                kt = clock.getTime()
+                                kt = core.getTime()
                         if k == 'escape':
                             raise SystemExit("被试中止（Esc）")
-                        if onset['t'] is None or kt < onset['t']:
+                        rt = kt - onset_t
+                        if rt < 0.0:
                             continue  # 刺激出现之前的按键不予采信
-                        rt = kt - onset['t']
                         if first_key is None:
                             first_key = k
                             rt_first = rt
                         if k == correct_key:
                             rt_correct = rt
                             done = True
-                            break  # 本帧后续按键不再计入错误
+                            break  # 本次轮询后续按键不再计入错误
                         n_err += 1
                         if err_mode == 'advance':
                             rt_correct = rt
@@ -1482,34 +1646,25 @@ def run_experiment(cfg, code, order, seed, attr_side=None, flip_attr=False,
                     if done:
                         break
 
-                    # 2) 刺激还没出现：等待 ITI 结束并记录真实翻转时刻
-                    if onset['t'] is None:
-                        if clock.getTime() >= iti_trigger:
-                            stim.setAutoDraw(True)
-                            t_abs = win.flip()
-                            if _use_flip_time and t_abs is not None:
-                                onset['t'] = t_abs + _to_clock
-                            else:
-                                onset['t'] = clock.getTime()
-                        else:
-                            win.flip()
+                    if mark_on and not mark_drawn:
+                        mark.setAutoDraw(True)
+                        win.flip()
+                        mark_drawn = True
                         continue
 
-                    # 3) 刺激已出现：显示红 X、检查超时
-                    if mark_on:
-                        mark.setAutoDraw(True)
-                    if rt_timeout > 0 and (clock.getTime() - onset['t']) > rt_timeout:
+                    if rt_timeout > 0 and (core.getTime() - onset_t) > rt_timeout:
                         timed_out = 1
                         done = True
                         break
-                    win.flip()
 
-                # 立即清除中央刺激与红 X（顶部标签保持常亮），从此刻起算下一试次 ITI
+                    time.sleep(0.0005)
+
+                # 立即清除中央刺激与红 X（类别标签保持常亮），从清除帧起算下一试次 ITI
                 stim.setAutoDraw(False)
                 mark.setAutoDraw(False)
-                win.flip()
-                clock = core.Clock()
-                event.clearEvents()
+                t_clear = win.flip()
+                iti_start = (t_clear + _flip_to_mono) if t_clear is not None else core.getTime()
+                event.clearEvents('keyboard')
 
                 # 在 ITI 期间即时落盘，不给下一次刺激呈现增加额外延迟
                 writer.writerow(dict(
@@ -1560,25 +1715,35 @@ def run_experiment(cfg, code, order, seed, attr_side=None, flip_attr=False,
             _save_snapshot(stem + '.json', snapshot)
         except Exception:
             pass
-        # 任何异常或 Esc 中止时确保释放全屏窗口，防止卡死桌面
-        if not snapshot['completed'] and not win_closed:
-            try:
-                win.close()
-                win_closed = True
-            except Exception:
-                pass
+        # 任何异常或 Esc 中止时确保释放全屏窗口与高精度定时器，防止卡死桌面
+        if not snapshot['completed']:
+            if _high_res_timer_on:
+                _win_high_res_timer(False)
+                _high_res_timer_on = False
+            if not win_closed:
+                try:
+                    win.close()
+                    win_closed = True
+                except Exception:
+                    pass
 
     # ---------------- 致谢 ----------------
     try:
-        thanks_stim = text(instr['thanks'], height=0.06)
+        try:
+            thanks_body = instr['thanks'].format(
+                L='左侧', R='右侧', KEY_L=kl.upper(), KEY_R=kr.upper())
+        except (KeyError, IndexError, ValueError):
+            thanks_body = instr['thanks']
+        thanks_stim = text(thanks_body, height=0.06)
         thanks_stim.setAutoDraw(True)
         win.flip()
-        core.wait(2.0)
-        event.clearEvents()
-        wait_any_key(min_time=0.3)
+        wait_any_key(min_time=2.0)
         thanks_stim.setAutoDraw(False)
         win.flip()
     finally:
+        if _high_res_timer_on:
+            _win_high_res_timer(False)
+            _high_res_timer_on = False
         if not win_closed:
             win.close()
             win_closed = True
@@ -1643,14 +1808,18 @@ def ask_participant_info():
             continue
         try:
             sess_in = input('测次（直接回车默认为 1）：').strip()
-            sess = int(sess_in) if sess_in else 1
+            try:
+                sess = int(sess_in) if sess_in else 1
+            except ValueError:
+                print('测次格式不对，已重置为 1。')
+                sess = 1
             if sess < 1:
                 print('测次必须 >= 1，已重置为 1。')
                 sess = 1
             experimenter = input('主试姓名（可留空直接回车）：').strip()
             prior_iat = input('此前是否做过 IAT（否/是/不确定，可留空）：').strip()
-        except (EOFError, KeyboardInterrupt, ValueError):
-            sess, experimenter, prior_iat = 1, '', ''
+        except (EOFError, KeyboardInterrupt):
+            return None, None, None, 1, '', ''
         return order, attr_side, code, sess, experimenter, prior_iat
     print("编号连续 3 次不正确。")
     return None, None, None, 1, '', ''
