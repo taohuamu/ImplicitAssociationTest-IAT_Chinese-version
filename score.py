@@ -96,12 +96,14 @@ def _rt_ms(x):
 
 
 def _parse_penalty(val):
-    """解析 error_penalty：支持 '2sd' 或非负数值（毫秒）。"""
+    """解析 error_penalty：支持 '2sd' 或非负有限数值（毫秒）。"""
     if isinstance(val, str) and val.strip().lower() == '2sd':
         return '2sd'
+    if isinstance(val, bool) or val is None:
+        raise ValueError("error_penalty 必须是有限数字或 '2sd'：%r" % (val,))
     num = float(val)
-    if num < 0:
-        raise ValueError("error_penalty 不能为负数：%r" % (val,))
+    if not math.isfinite(num) or num < 0:
+        raise ValueError("error_penalty 必须是非负有限数字或 '2sd'：%r" % (val,))
     return num
 
 
@@ -145,16 +147,25 @@ def load_options(args):
     """优先级：命令行 > config.yaml（或 --config）的 scoring 段 > DEFAULTS。"""
     opt = dict(DEFAULTS)
     nullable_keys = {'error_rate_exclude', 'high_error_flag'}
-    cfg_path = getattr(args, 'config', None) or os.path.join(BASE_DIR, 'config.yaml')
+    explicit_cfg = getattr(args, 'config', None)
+    cfg_path = explicit_cfg or os.path.join(BASE_DIR, 'config.yaml')
+    if explicit_cfg is not None and not os.path.exists(cfg_path):
+        raise ValueError("找不到指定的配置文件：%s" % cfg_path)
     if os.path.exists(cfg_path):
         try:
             with open(cfg_path, encoding='utf-8-sig') as f:
                 cfg = yaml.safe_load(f) or {}
+            if not isinstance(cfg, dict):
+                raise ValueError("配置文件顶层应为映射")
             sc = cfg.get('scoring') or {}
+            if not isinstance(sc, dict):
+                raise ValueError("scoring 段应为映射")
             for k in opt:
                 if k in sc and (sc[k] is not None or k in nullable_keys):
                     opt[k] = sc[k]
         except Exception as e:
+            if explicit_cfg is not None:
+                raise ValueError("读取指定配置文件 %s 失败：%s" % (cfg_path, e))
             print('读取 %s 的 scoring 段失败，使用默认值：%s' % (os.path.basename(cfg_path), e))
 
     if getattr(args, 'error_rate_exclude', None) is not None:
@@ -165,6 +176,22 @@ def load_options(args):
         opt['error_penalty'] = args.penalty
 
     opt['error_penalty'] = _parse_penalty(opt['error_penalty'])
+    for k, lo, hi in (('rt_max', 1.0, None), ('fast_rt', 0.0, None),
+                      ('fast_pct_limit', 0.0, 1.0)):
+        if isinstance(opt[k], bool) or opt[k] is None:
+            raise ValueError("scoring.%s 必须是有限数字：%r" % (k, opt[k]))
+        val = float(opt[k])
+        if not math.isfinite(val) or val < lo or (hi is not None and val > hi):
+            raise ValueError("scoring.%s 超出合理范围：%r" % (k, opt[k]))
+        opt[k] = val
+    for k in ('error_rate_exclude', 'high_error_flag'):
+        if opt[k] is not None:
+            if isinstance(opt[k], bool):
+                raise ValueError("scoring.%s 必须是 [0, 1] 内的数字：%r" % (k, opt[k]))
+            val = float(opt[k])
+            if not math.isfinite(val) or val < 0.0 or val > 1.0:
+                raise ValueError("scoring.%s 必须在 [0, 1] 之间：%r" % (k, opt[k]))
+            opt[k] = val
     return opt
 
 
@@ -245,7 +272,11 @@ def _compute_d_from_rows(ok_rows, opt, ref_mean_c=None, ref_sd_c=None):
         block_pairing[b] = r.get('pairing', '')
 
     block_scoring = {}
+    no_correct_adv_blocks = []
     for b, items in by_block.items():
+        if (b not in block_mean_c
+                and any((r.get('error_mode') or 'correct').lower() == 'advance' for r, _ in items)):
+            no_correct_adv_blocks.append(b)
         block_scoring[b] = [_scoring_rt(r, rt, block_mean_c, block_sd_c, penalty)
                             for r, rt in items]
 
@@ -267,6 +298,9 @@ def _compute_d_from_rows(ok_rows, opt, ref_mean_c=None, ref_sd_c=None):
 
     vpref = _variant_prefix(ok_rows, opt)
     notes = []
+    if no_correct_adv_blocks:
+        notes.append('区块 %s 在 advance 模式下无首次正确试次，错误替换退回原始反应时'
+                     % ','.join(str(b) for b in sorted(no_correct_adv_blocks)))
     if len(comp_blocks) != len(inc_blocks):
         notes.append('联合区块数不对称（相容 %d 块 vs 不相容 %d 块）'
                      % (len(comp_blocks), len(inc_blocks)))
@@ -448,12 +482,37 @@ def score_participant(pid, rows, opt):
     if comp_all and inc_all:
         d1998 = st.mean(clamp_log(inc_all)) - st.mean(clamp_log(comp_all))
 
-    # ---- 剔除判断与提示（附录 B 第 5 步 + 推荐 C2） ----
+    # ---- 剔除判断与提示（附录 B 第 5 步 + 推荐 C1 / C2） ----
     reasons = []
     notes = [d_note] if d_note else []
 
     if n_total == 0:
         reasons.append('没有联合区块数据')
+    else:
+        # 检查是否因中途按 Esc 导致实验未完成（联合区块数不对称或区块未跑满设定试次）
+        blk_counts = {}
+        blk_planned = {}
+        blk_pairings = {}
+        for r in combined:
+            b = _int_or(r.get('block'), 0)
+            blk_counts[b] = blk_counts.get(b, 0) + 1
+            bp = _int_or(r.get('block_trials'), 0)
+            if bp > 0:
+                blk_planned[b] = bp
+            blk_pairings[b] = r.get('pairing', '')
+        n_comp_blks = sum(1 for p in blk_pairings.values() if p == 'compatible')
+        n_inc_blks = sum(1 for p in blk_pairings.values() if p == 'incompatible')
+        incomplete_blks = [
+            '区块%d(%d/%d)' % (b, blk_counts[b], blk_planned[b])
+            for b in sorted(blk_planned)
+            if blk_counts[b] < blk_planned[b]
+        ]
+        if n_comp_blks != n_inc_blks:
+            reasons.append('实验未完成（联合区块不对称：相容 %d 块 vs 不相容 %d 块）'
+                           % (n_comp_blks, n_inc_blks))
+        elif incomplete_blks:
+            reasons.append('实验未完成（试次不完整：%s）' % '、'.join(incomplete_blks))
+
     if _isfinite(pct_fast) and pct_fast > fast_limit:
         reasons.append('快速试次 %.1f%% > %.0f%%' % (pct_fast * 100, fast_limit * 100))
 
@@ -734,11 +793,12 @@ def format_report(results, opt, rel, multisess_avg, retest_info, item_stats):
         lines.append('  均值 = %.4f，标准差 = %.4f，中位数 = %.4f，范围 = [%.4f, %.4f]'
                      % (m_d, sd_d, med_d, min(ds), max(ds)))
 
-        # B1 / B2 / B11 分组核查
+        # B1 / B2 / B11 / B12 分组核查
         for title, field in (('B1 联合任务顺序（T vs F）', 'order'),
                              ('B2 属性词侧别（L vs R）', 'attr_side'),
                              ('B1×B2 四格单元（cb_cell）', 'cb_cell'),
-                             ('B11 主试分布（experimenter）', 'experimenter')):
+                             ('B11 主试分布（experimenter）', 'experimenter'),
+                             ('B12 既往 IAT 经验（prior_iat）', 'prior_iat')):
             grp = _group_breakdown(valid_rows, field)
             if len(grp) >= 2:
                 parts = []
@@ -817,8 +877,8 @@ def main():
 
     ap = argparse.ArgumentParser(description='IAT 计分与诊断（Greenwald et al., 2022 附录 B / C1–C4）')
     ap.add_argument('files', nargs='*', help='要计分的 csv 文件；留空则扫描 --data 目录')
-    ap.add_argument('--config', default=os.path.join(BASE_DIR, 'config.yaml'),
-                    help='读取 scoring 参数的配置文件路径（默认 config.yaml）')
+    ap.add_argument('--config', default=None,
+                    help='读取 scoring 参数的配置文件路径（默认读取程序同目录 config.yaml）')
     ap.add_argument('--data', default=os.path.join(BASE_DIR, 'data'))
     ap.add_argument('--out', default=None)
     ap.add_argument('--error-rate-exclude', type=float, default=None,
@@ -842,19 +902,29 @@ def main():
 
     skip_prefixes = ('processed', 'item_stats', 'block_stats', 'participant_averaged')
     if args.files:
-        paths = list(args.files)
+        paths = [p for p in args.files if os.path.abspath(p) != out_abs]
     else:
-        paths = sorted(glob.glob(os.path.join(args.data, '*.csv')))
-    paths = [p for p in paths if os.path.abspath(p) != out_abs
-             and not os.path.basename(p).startswith(skip_prefixes)]
+        paths = [p for p in sorted(glob.glob(os.path.join(args.data, '*.csv')))
+                 if os.path.abspath(p) != out_abs
+                 and not os.path.basename(p).startswith(skip_prefixes)]
 
     if not paths:
+        if args.files:
+            sys.exit('没有找到可计分的输入文件（指定文件与输出路径相同或列表为空）。')
         sys.exit('没有找到数据文件（%s 下没有 csv）。' % args.data)
 
     # 按 (participant, session) 分组：不同测次保留以支持 B9 / C4；同测次多文件取试次较多者
     by_key = {}
     for p in paths:
-        rows = load_rows([p])
+        if not os.path.exists(p):
+            print('跳过 %s：文件不存在' % p)
+            continue
+        try:
+            rows = load_rows([p])
+        except (UnicodeDecodeError, csv.Error, OSError) as e:
+            print('跳过 %s：无法按 UTF-8 读取（%s；如曾用 Excel/WPS 另存可能已转为 GBK）'
+                  % (os.path.basename(p), type(e).__name__))
+            continue
         if not rows:
             continue
         missing = REQUIRED_COLS - set(rows[0].keys())
@@ -862,7 +932,7 @@ def main():
             print('跳过 %s：不是 IAT 数据文件（缺少列 %s）'
                   % (os.path.basename(p), '、'.join(sorted(missing))))
             continue
-        pid = rows[0].get('participant') or os.path.basename(p).split('_')[0]
+        pid = str(rows[0].get('participant') or os.path.basename(p).split('_')[0]).strip()
         sess = str(rows[0].get('session') or '1').strip() or '1'
         key = (pid, sess)
         prev = by_key.get(key)
@@ -875,7 +945,8 @@ def main():
             by_key[key] = keep
 
     if not by_key:
-        print('没有可计分的有效 IAT 数据行（%s 下的 csv 可能均为空文件或非 IAT 格式）。' % args.data)
+        src_desc = '指定文件' if args.files else ('%s 下的 csv' % args.data)
+        print('没有可计分的有效 IAT 数据行（%s 可能均不存在、为空文件或非 IAT 格式）。' % src_desc)
         return 1
 
     sorted_items = sorted(by_key.items(), key=lambda kv: (kv[0][0], _int_or(kv[0][1], 1)))
