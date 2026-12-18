@@ -1,6 +1,7 @@
 # 被试数据不入库
 data/*.csv
 data/*.json
+data/*.txt
 data/processed.csv
 data/作废/
 
@@ -8,8 +9,11 @@ data/作废/
 __pycache__/
 *.py[cod]
 *.egg-info/
+.venv/
+venv/
 
-# 编辑器与系统
+# 本地备份、编辑器与系统
+*.bak*
 .vscode/
 .idea/
 .DS_Store

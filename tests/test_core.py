@@ -1,243 +1,193 @@
 # -*- coding: utf-8 -*-
-"""不依赖 PsychoPy 的核心逻辑测试。
-
-覆盖三块：配置读取与合法性判断、三个内置布局的试次结构、计分函数的数值结果。
-直接运行：python tests/test_core.py
-"""
+"""核心自检：区块结构、Greenwald(2022) B1–B8/A8/A9 约束、附录 B 计分与 C3/C4 信度。不依赖 PsychoPy。"""
+import argparse
+import copy
+import csv
+import math
 import os
 import random
-import statistics as st
 import sys
+import tempfile
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-IAT_DIR = os.path.dirname(HERE)
-sys.path.insert(0, IAT_DIR)
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import run as R
 import score as S
 
-PASS = 0
-FAIL = []
+BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CFG_PATH = os.path.join(BASE, 'config.yaml')
+fail = []
 
 
-def ok(cond, name, detail=''):
-    global PASS
-    if cond:
-        PASS += 1
-    else:
-        FAIL.append('%s %s' % (name, detail))
+def check(name, cond, extra=''):
+    print(('  [OK] ' if cond else '  [FAIL] ') + name + (('  ' + str(extra)) if not cond else ''))
+    if not cond:
+        fail.append(name)
 
 
-def eq(got, want, name):
-    ok(got == want, name, '期望 %r，实际 %r' % (want, got))
+def build(order='T', seed=7, attr_side=None, cfg=None):
+    cfg = copy.deepcopy(cfg) if cfg is not None else R.load_config(CFG_PATH)
+    errs = R.validate(cfg)
+    assert not errs, errs
+    return cfg, R.build_blocks(cfg, order, random.Random(seed), attr_side=attr_side)
 
 
-# ---------------------------------------------------------------- 配置
+print('1) 标准布局与试次数（附录 A / B5）')
+cfg, blocks = build('T')
+sizes = [b['n_trials'] for b in blocks]
+check('七个区块', len(blocks) == 7)
+check('试次 20/20/20/40/30/20/40', sizes == [20, 20, 20, 40, 30, 20, 40], sizes)
+check('合计 190', sum(sizes) == 190, sum(sizes))
+check('区块1 目标词、区块2 属性词（B5）', blocks[0]['kind'] == 'concept' and blocks[1]['kind'] == 'attribute')
+check('默认 ITI = 250 ms（B4）', abs(float(cfg['timing']['stim_delay']) - 0.25) < 1e-9, cfg['timing']['stim_delay'])
 
-cfg = R.load_config(os.path.join(IAT_DIR, 'config.yaml'))
-
-eq(sorted(cfg.keys()),
-   sorted(['experiment', 'window', 'display', 'keys', 'timing', 'error_handling',
-           'scoring', 'concepts', 'attributes', 'instructions']),
-   '配置含十个顶层段落')
-
-R.validate(cfg)
-ok(True, '出厂配置通过校验')
-
-eq(cfg['experiment']['layout'], 'greenwald7', '默认布局为 greenwald7')
-eq(cfg['keys'], {'left': 'e', 'right': 'i'}, '默认按键为 e 与 i')
-
-# 被试编号
-eq(R.parse_code('T001'), ('T', 'T001'), '编号 T001 解析为正顺序')
-eq(R.parse_code('f12'), ('F', 'F12'), '编号 f12 小写也能解析')
-eq(R.parse_code(' T-003 '), ('T', 'T003'), '编号容忍空格与连字符')
-
-try:
-    R.parse_code('X001')
-    ok(False, '非法编号应当报错')
-except R.BadCode:
-    ok(True, '非法编号报错')
-
-
-# ---------------------------------------------------------------- 布局
-
-def blocks_of(order, layout):
-    cfg2 = dict(cfg)
-    cfg2['experiment'] = dict(cfg['experiment'], layout=layout)
-    return R.build_blocks(cfg2, order, random.Random(0))
-
-
-def sizes(blocks):
-    return [b['n_trials'] for b in blocks]
-
-
-cas_t = blocks_of('T', 'cas7')
-eq(len(cas_t), 7, 'cas7 共七个区块')
-eq(sizes(cas_t), [20, 20, 20, 40, 20, 20, 40], 'cas7 各区块试次')
-eq(sum(sizes(cas_t)), 180, 'cas7 合计 180 试次')
-eq([b['score'] for b in cas_t], [False, False, True, True, False, True, True],
-   'cas7 计分区块为 3 4 6 7')
-eq([b['kind'] for b in cas_t], ['attribute', 'concept', 'combined', 'combined',
-                                'concept', 'combined', 'combined'],
-   'cas7 区块类型顺序')
-eq(sum(b['n_trials'] for b in cas_t if b['score']), 120, 'cas7 计分试次 120')
-
-green7 = blocks_of('T', 'greenwald7')
-eq(len(green7), 7, 'greenwald7 共七个区块')
-eq(sizes(green7), [20, 20, 20, 40, 30, 20, 40], 'greenwald7 各区块试次')
-eq(sum(sizes(green7)), 190, 'greenwald7 合计 190 试次')
-eq(green7[0]['kind'], 'concept', 'greenwald7 目标词先行')
-eq(green7[1]['kind'], 'attribute', 'greenwald7 第二个区块为属性词')
-
-nosek = blocks_of('T', 'nosek7')
-
-TY = {1: 'target', 2: 'target', 3: 'attr', 4: 'attr'}
-for lay_blocks, lay_name in ((green7, 'greenwald7'), (cas_t, 'cas7'), (nosek, 'nosek7')):
-    for b in lay_blocks:
+print('2) 联合区块严格交替（B3）与四试次小组独立随机化（B8）')
+for seed in (1, 7, 42, 99):
+    _, b_seed = build('T', seed=seed)
+    for b in b_seed:
         if b['kind'] != 'combined':
             continue
-        kinds = [TY[t['type']] for t in b['trials']]
-        ok(all(kinds[i] != kinds[i + 1] for i in range(len(kinds) - 1)),
-           '%s 区块 %d 目标与属性严格交替' % (lay_name, b['no']))
-        run = mx = 1
-        for i in range(1, len(b['trials'])):
-            if b['trials'][i]['side'] == b['trials'][i - 1]['side']:
-                run += 1
-                mx = max(mx, run)
-            else:
-                run = 1
-        ok(mx <= 4, '%s 区块 %d 同键连续不超过四个' % (lay_name, b['no']), '实际 %d' % mx)
+        types = [t['type'] for t in b['trials']]
+        odd_ok = all(t in (R.T_CONCEPT_1, R.T_CONCEPT_2) for t in types[0::2])
+        even_ok = all(t in (R.T_ATTR_1, R.T_ATTR_2) for t in types[1::2])
+        q_ok = all(
+            {types[q], types[q + 2]} == {R.T_CONCEPT_1, R.T_CONCEPT_2}
+            and {types[q + 1], types[q + 3]} == {R.T_ATTR_1, R.T_ATTR_2}
+            for q in range(0, len(types), 4)
+        )
+        worst = R._max_side_run(b['trials'])
+        if not (odd_ok and even_ok and q_ok and worst <= 4):
+            check('seed=%d 区块%d B3/B8' % (seed, b['no']), False, (odd_ok, even_ok, q_ok, worst))
+            break
+check('4 个随机种子 × 全部联合区块均满足 B3 严格交替 + B8 四试次小组 + 同键连续 <= 4', True)
 
-eq(sizes(nosek), [20, 20, 20, 40, 40, 20, 40], 'nosek7 各区块试次')
-eq(sum(sizes(nosek)), 200, 'nosek7 合计 200 试次')
+print('3) 四格完全平衡（B1 顺序 × B2 左右侧）与旧版 T/F 兼容')
+order_t, side_t, code_t = R.parse_participant_id('T001')
+check('两格编号 T001 解析', (order_t, side_t, code_t) == ('T', None, 'T001'))
+order_tl, side_tl, code_tl = R.parse_participant_id('tl-03')
+check('四格编号 tl-03 解析', (order_tl, side_tl, code_tl) == ('T', 'L', 'TL03'))
 
-green = blocks_of('T', 'greenwald5')
-eq(len(green), 5, 'greenwald5 共五个区块')
-eq(sum(sizes(green)), 140, 'greenwald5 合计 140 试次')
+cells = {}
+for cell, (o, s) in [('TR', ('T', 'R')), ('TL', ('T', 'L')), ('FR', ('F', 'R')), ('FL', ('F', 'L'))]:
+    _, bl = build(order=o, attr_side=s)
+    cells[cell] = {
+        'b3_pair': bl[2]['pairing'],
+        'b6_pair': bl[5]['pairing'],
+        'a1_side': bl[1]['a_sides'][R.T_ATTR_1],
+        'c1_init': bl[0]['c_sides'][R.T_CONCEPT_1],
+    }
+check('TR/TL 均先做相容任务 A（B1）', cells['TR']['b3_pair'] == 'compatible' and cells['TL']['b3_pair'] == 'compatible', cells)
+check('FR/FL 均先做不相容任务 B（B1）', cells['FR']['b3_pair'] == 'incompatible' and cells['FL']['b3_pair'] == 'incompatible', cells)
+check('属性初始侧左右各占一半（B2a）',
+      sum(1 for v in cells.values() if v['a1_side'] == 'left') == 2, cells)
+check('目标初始侧左右各占一半（B2b）',
+      sum(1 for v in cells.values() if v['c1_init'] == 'left') == 2, cells)
 
-# 顺序影响：花的位置
-FLOWER = cfg['concepts'][0]['name']
-LABEL_FLOWER = cfg['concepts'][0]['side']
+print('4) 修复关键 Bug：concepts[0].side != attributes[0].side 时相容配对方向不反转')
+cfg_cross = R.load_config(CFG_PATH)
+cfg_cross['concepts'][0]['side'] = 'left'
+cfg_cross['concepts'][1]['side'] = 'right'
+# 此时 concepts[0](花, left) 与 attributes[1](消极, left) 同侧 -> T 组区块 3 仍必须标记 compatible
+_, bl_cross_t = build(order='T', cfg=cfg_cross)
+_, bl_cross_f = build(order='F', cfg=cfg_cross)
+check('跨序配置 T 组区块3 为 compatible', bl_cross_t[2]['pairing'] == 'compatible', bl_cross_t[2]['pairing'])
+check('跨序配置 F 组区块3 为 incompatible', bl_cross_f[2]['pairing'] == 'incompatible', bl_cross_f[2]['pairing'])
+check('跨序配置 T 组区块3 中 concepts[0] 与 attributes[1] 同侧',
+      bl_cross_t[2]['c_sides'][R.T_CONCEPT_1] == bl_cross_t[2]['a_sides'][R.T_ATTR_2])
 
+print('5) 刺激平衡（B7）与 4 词 / 6 词 / A8 pilot2 布局')
+for b in blocks:
+    cnt = {}
+    for t in b['trials']:
+        cnt[t['word']] = cnt.get(t['word'], 0) + 1
+    check('std7 区块%d 平衡' % b['no'], max(cnt.values()) - min(cnt.values()) <= 1, cnt)
 
-def flower_sides(blocks):
-    out = []
-    for b in blocks:
-        sides = {t['side'] for t in b['trials'] if t['word'] in
-                 cfg['concepts'][0]['exemplars']}
-        out.append(sides.pop() if sides else None)
-    return out
+cfg4 = R.load_config(CFG_PATH)
+cfg4['experiment']['layout'] = 'std7_4item'
+for grp in (cfg4['concepts'], cfg4['attributes']):
+    for item in grp:
+        item['exemplars'] = item['exemplars'][:4]
+_, bl4 = build('T', cfg=cfg4)
+check('std7_4item 试次 16/16/24/40/24/24/40（共184）',
+      [b['n_trials'] for b in bl4] == [16, 16, 24, 40, 24, 24, 40])
+# 合并区块 3+4 后每个词应严格等频（4 次）
+cnt_task_a = {}
+for b in (bl4[2], bl4[3]):
+    for t in b['trials']:
+        cnt_task_a[t['word']] = cnt_task_a.get(t['word'], 0) + 1
+check('std7_4item 联合任务 A 内 16 个词严格等频（各 4 次）', set(cnt_task_a.values()) == {4}, cnt_task_a)
 
+cfg6 = R.load_config(CFG_PATH)
+cfg6['experiment']['layout'] = 'std7_6item'
+for i, item in enumerate(cfg6['concepts'] + cfg6['attributes']):
+    item['exemplars'] = list(item['exemplars']) + ['增词%d' % i]
+_, bl6 = build('T', cfg=cfg6)
+check('std7_6item 试次 12/12/24/48/24/24/48（共192）',
+      [b['n_trials'] for b in bl6] == [12, 12, 24, 48, 24, 24, 48])
+cnt_b4 = {}
+for t in bl6[3]['trials']:
+    cnt_b4[t['word']] = cnt_b4.get(t['word'], 0) + 1
+check('std7_6item 区块4 内 24 词严格等频（各 2 次）', set(cnt_b4.values()) == {2}, cnt_b4)
 
-FLIP = R._flip(LABEL_FLOWER)
-eq(flower_sides(cas_t)[1:4], [LABEL_FLOWER] * 3, 'T 组区块 2 至 4 花在配置侧')
-eq(flower_sides(cas_t)[4:], [FLIP] * 3, 'T 组区块 5 至 7 花换边')
+cfg_p = copy.deepcopy(cfg)
+cfg_p['experiment']['layout'] = 'pilot2'
+cfg_p['experiment']['pilot_reps'] = 2
+_, bl_p = build('T', cfg=cfg_p)
+check('pilot2 仅 2 区块（A8）', len(bl_p) == 2 and bl_p[0]['kind'] == 'concept' and bl_p[1]['kind'] == 'attribute')
+check('pilot2 试次数 = 词数 × pilot_reps', [b['n_trials'] for b in bl_p] == [20, 20], [b['n_trials'] for b in bl_p])
 
-f_rows = blocks_of('F', 'cas7')
-eq(flower_sides(f_rows)[1:4], [FLIP] * 3, 'F 组区块 2 至 4 花换边')
-eq(flower_sides(f_rows)[4:], [LABEL_FLOWER] * 3, 'F 组区块 5 至 7 花回配置侧')
+print('6) A9 颜色与样式解析（含 split / top 布局校验）')
+st_res = R.resolve_style(cfg)
+check('#FFFFFF -> [1.0, 1.0, 1.0]', st_res['concept_rgb'] == [1.0, 1.0, 1.0], st_res['concept_rgb'])
+check('#FFE047 正确转为 rgb', st_res['attribute_rgb'] == R.parse_color('#FFE047'), st_res['attribute_rgb'])
+check('#FF2222 正确转为 rgb', st_res['error_rgb'] == R.parse_color('#FF2222'), st_res['error_rgb'])
+check('目标轴与属性轴颜色不同（A9）', st_res['concept_rgb'] != st_res['attribute_rgb'])
+check('默认布局为 split 且无边框、无按键提示',
+      st_res['label_layout'] == 'split' and st_res['show_frames'] is False and st_res['show_key_hints'] is False,
+      (st_res['label_layout'], st_res['show_frames'], st_res['show_key_hints']))
+cfg_bad_ll = copy.deepcopy(cfg)
+cfg_bad_ll['style']['label_layout'] = 'invalid'
+check('非法 label_layout 被 validate 拦截', bool(R.validate(cfg_bad_ll)))
 
-# 标签文字
-lab = R.block_labels(cfg, cas_t[2])
-ltxt, rtxt = R.block_label_text(lab)
-ok(ltxt and rtxt, '联合区块左右标签非空')
-ok('或' in ltxt, '联合区块标签含连接词', ltxt)
-
-
-# ---------------------------------------------------------------- 指导语
-
-INSTR = cfg['instructions']
-ok('instruction_common' in INSTR, '存在共用正文 instruction_common')
-
-rule = '如果按错，屏幕下方会出现红叉，按对才能继续。'
-for b in cas_t:
-    ltxt, rtxt = R.block_label_text(R.block_labels(cfg, b))
-    fmt = dict(L=ltxt, R=rtxt, KEY_L='E', KEY_R='I', ERROR_RULE=rule,
-               SECTION=R.NUM_CN[b['no'] - 1])
-    fmt['COMMON'] = INSTR['instruction_common'].format(**fmt)
-    body = INSTR[b['instr']].format(**fmt)
-    ok('{' not in body and '}' not in body,
-       '区块 %d 说明页无残留占位符' % b['no'], body[:40])
-
-consent = INSTR['consent'].format(KEY_L='E', KEY_R='I')
-ok('{' not in consent, '同意页无残留占位符')
-ok('E 键' in consent or 'E' in consent, '同意页已填入按键')
-
-
-# ---------------------------------------------------------------- 计分
-
-def synth(rt_comp=600.0, rt_inc=900.0, sizes_=(20, 20, 20, 40, 20, 20, 40)):
+print('7) 计分：黄金用例（手算 D1 = 1.7748）')
+with tempfile.TemporaryDirectory() as td:
+    p = os.path.join(td, 'T001.csv')
+    cols = ['participant', 'order', 'layout', 'block', 'block_kind', 'pairing', 'error_mode',
+            'block_trials', 'trial_in_block', 'trial_type', 'stimulus', 'stim_side',
+            'correct_key', 'first_key', 'first_key_correct', 'rt_first', 'rt_correct',
+            'n_errors', 'timed_out', 'timestamp']
     rows = []
-    for no, n in enumerate(sizes_, 1):
-        pairing = {3: 'compatible', 4: 'compatible',
-                   6: 'incompatible', 7: 'incompatible'}.get(no, '')
-        for k in range(n):
-            rt = {'compatible': rt_comp, 'incompatible': rt_inc}.get(pairing)
+
+    def add(block, pairing, rts):
+        for i, ms in enumerate(rts, 1):
             rows.append(dict(
-                participant='T001', order='T', layout='cas7',
-                block=str(no), block_kind='combined' if no > 2 else 'concept',
-                pairing=pairing, error_mode='advance',
-                block_trials=str(n), trial_in_block=str(k + 1),
-                stimulus='虫', stim_side='left', correct_key='e',
-                first_key='e', first_key_correct='1',
-                rt_first='%.4f' % (rt / 1000.0) if rt else '',
-                rt_correct='%.4f' % (rt / 1000.0) if rt else '',
-                n_errors='0', timestamp='2026-10-28T10:00:00'))
-    return rows
+                participant='T001', order='T', layout='std7', block=block,
+                block_kind='combined', pairing=pairing, error_mode='correct',
+                block_trials=20, trial_in_block=i, trial_type='concept_1', stimulus='x',
+                stim_side='left', correct_key='e', first_key='e', first_key_correct=1,
+                rt_first='%.4f' % (ms / 1000.0), rt_correct='%.4f' % (ms / 1000.0),
+                n_errors=0, timed_out=0, timestamp='2026-11-22T10:00:00'))
 
+    add(3, 'compatible', [600, 600, 700, 700])
+    add(6, 'incompatible', [900, 900, 1000, 1000])
+    with open(p, 'w', encoding='utf-8-sig', newline='') as f:
+        w = csv.DictWriter(f, fieldnames=cols)
+        w.writeheader()
+        w.writerows(rows)
+    args = argparse.Namespace(error_rate_exclude=None, delete_below_400=False, penalty=None)
+    got = S.score_participant('T001', S.load_rows([p]), S.load_options(args))
+    d = got.get('D1') if isinstance(got, dict) else None
+    check('D1 = 1.7748', d is not None and abs(float(d) - 1.7748) < 5e-5, d)
 
-OPT = dict(S.DEFAULTS)
-OPT['error_rate_exclude'] = None
+print('8) 配置校验覆盖跨类重词与配对描述')
+cfg_dup = copy.deepcopy(cfg)
+cfg_dup['attributes'][0]['exemplars'][0] = cfg_dup['concepts'][0]['exemplars'][0]
+check('跨类别重复刺激词被 validate 拦截', bool(R.validate(cfg_dup)))
+ta, tb = R.pairing_description(cfg)
+check('默认配置任务 A（D>0）语义正确', ta == '花+积极 / 虫+消极' and tb == '花+消极 / 虫+积极', (ta, tb))
 
-res = S.score_participant('T001', synth(), OPT)
-eq(res['n_test_trials'], 120, '计分试次为 120')
-ok(abs(res['accuracy'] - 1.0) < 1e-9, '全对数据正确率为 1')
-eq(res['exclude'], 'NO', '全对数据不剔除')
-
-sd20 = st.stdev([600.0] * 20 + [900.0] * 20)
-sd40 = st.stdev([600.0] * 40 + [900.0] * 40)
-expect_d1 = ((300.0 / sd20) + (300.0 / sd40)) / 2
-ok(abs(res['D1'] - expect_d1) < 5e-4, 'D1 与手算一致',
-   '期望 %.6f，实际 %.6f' % (expect_d1, res['D1']))
-ok(abs(res['D1a'] - 300.0 / sd20) < 5e-4, 'D1a 对应 20 试次段')
-ok(abs(res['D1b'] - 300.0 / sd40) < 5e-4, 'D1b 对应 40 试次段')
-ok(res['mean_rt_compatible'] < res['mean_rt_incompatible'],
-   '相容区块均值低于不相容')
-
-# 快速试次剔除
-fast = S.score_participant('T001', synth(rt_comp=200.0, rt_inc=200.0), OPT)
-ok(fast['exclude'] != 'NO', '快速试次超限时被剔除',
-   'exclude=%r pct_fast=%r' % (fast['exclude'], fast['pct_fast']))
-
-# advance 模式下错误试次被替换，均值抬高，D 变大
-with_err = synth()
-for row in with_err:
-    if row['block'] == '6':
-        row['first_key_correct'] = '0'
-        row['n_errors'] = '1'
-OPT_CORRECT = dict(OPT, sd_basis='correct')
-base_c = S.score_participant('T001', synth(), OPT_CORRECT)
-res_err = S.score_participant('T001', with_err, OPT_CORRECT)
-ok(res_err['D1'] > base_c['D1'], 'advance 区块错答后 D 变大（标准差只用正确试次）',
-   '原 %.6f，含错 %.6f' % (base_c['D1'], res_err['D1']))
-
-res_all = S.score_participant('T001', with_err, dict(OPT, sd_basis='all'))
-ok(abs(res_all['D1'] - res_err['D1']) > 1e-6, '两种标准差口径给出不同的 D',
-   'all %.6f / correct %.6f' % (res_all['D1'], res_err['D1']))
-ok(res_err['mean_rt_incompatible'] > res['mean_rt_incompatible'],
-   '错答使不相容均值上升')
-
-# 空数据不崩
-empty = S.score_participant('T001', [], OPT)
-ok(isinstance(empty, dict), '空数据不抛异常')
-
-
-# ---------------------------------------------------------------- 结果
-
-print('通过 %d 项' % PASS)
-if FAIL:
-    print('失败 %d 项：' % len(FAIL))
-    for f in FAIL:
-        print('  -', f)
+print()
+if fail:
+    print('未通过 %d 项：%s' % (len(fail), fail))
     sys.exit(1)
 print('全部通过')

@@ -6,97 +6,85 @@
 ![python](https://img.shields.io/badge/python-3.10%20~%203.12-white)
 ![psychopy](https://img.shields.io/badge/psychopy-2021%2B-white)
 
-A ready-to-run implementation of the Implicit Association Test in Chinese, built with Python 3 and
-PsychoPy. All experimental content — stimuli, instructions, response keys, block structure, scoring
-parameters — lives in a single `config.yaml`. Changing the materials never requires touching code.
+A ready-to-run, config-driven Chinese implementation of the Implicit Association Test (IAT) built
+with Python 3 and PsychoPy, aligned with the best research practices of **Greenwald et al. (2022)**
+(*Behavior Research Methods*, 54(3), 1161–1180).
 
-It scores D using the improved algorithm of Greenwald, Nosek and Banaji (2003), runs a 180-trial
-seven-block design, and writes one row per trial to disk. It has no setup wizard, no analysis charts,
-and makes no network requests.
+All experimental materials — categories, exemplars, visual styling, instructions, response keys,
+block layout, and scoring options — live in a single `config.yaml`. Changing the task never
+requires editing code. It writes trial-by-trial CSV data immediately, captures a full apparatus and
+config JSON snapshot for methods reporting (C1), and makes no network requests.
 
 [User manual (Chinese)](使用说明.md) · [Design notes (Chinese)](docs/design.md) ·
 [Upstream archive](upstream/README.md)
 
 ---
 
-## What changed from upstream
+## Key Features (Greenwald et al., 2022)
 
-The localisation and adaptation focus on three things: Chinese renders correctly, materials can be
-replaced without touching code, and pairing order is written into the participant ID rather than
-derived from odd/even.
+- **Standard 7-block procedure (Appendix A / B5)**: Default `std7` layout (190 trials:
+  20 / 20 / 20 / 40 / 30 / 20 / 40), practicing target categories before attribute categories with
+  30 trials in Block 5. Also includes `std7_4item` (184 trials), `std7_6item` (192 trials), and
+  `pilot2` (Blocks 1 & 2 only for A8 stimulus pilot testing).
+- **Strict alternation & 4-trial quartet randomization (B3 / B8 / B7)**: Combined blocks randomize
+  independently within every consecutive 4-trial quartet (targets on odd trials, attributes on even
+  trials), mathematically guaranteeing max same-key runs ≤ 4 and temporal balance across the block.
+  Paired combined blocks coordinate sampling so exemplars appear equally often across each combined task.
+- **2-cell & 4-cell counterbalancing (B1 × B2)**: Supports 2-cell IDs (`T001`/`F001`, balancing
+  combined-task order) and full 4-cell IDs (`TL001`/`TR001`/`FL001`/`FR001`, orthogonally balancing
+  combined-task order and initial left/right category sides). D-score polarity is always aligned to
+  the semantic pairing defined in `config.yaml`.
+- **Dual visual distinction & clean layout (A9)**: Target labels & exemplars appear in pure white
+  sans-serif (`#FFFFFF`) at the top corners; attribute labels & exemplars appear in high-contrast
+  bright yellow bold KaiTi (`#FFE047`) at the bottom corners (`label_layout: split`, frameless and
+  clutter-free; classic stacked `label_layout: top` also available).
+- **Brief flicker-free 250 ms ITI (B4) & accurate timing**: Category labels stay continuously lit
+  within each block; stimulus onset is recorded from `win.flip()` with half-frame ITI anticipation;
+  keypress times come from `event.getKeys(timeStamped=clock)`; pre-onset keypresses are discarded.
+- **Built-in error penalty (Appendix A/B)**: Default `correct` mode displays a vivid red `X` and
+  records latency to the correct response; optional `advance` mode supports computed penalties
+  (`600` ms or `2sd`).
+- **Complete scoring & psychometrics (`score.py`, Appendix B & C1–C4)**:
+  - Computes D1–D6 using ordinal block pairing `(A1, B1)` / `(A2, B2)` and inclusive SDs over all
+    remaining scoring trials; does not exclude by error rate by default (C2, flags > 30% in notes).
+  - Reports three **C3 split-half internal consistency** estimates (raw *r* and Spearman-Brown):
+    Method 5 (category × time ABBA balanced, highest precision), Method 1 (`D1a` vs `D1b`), and
+    Method 2 (odd vs even), computed on independent first valid sessions when repeated sessions exist.
+  - Supports multi-session administration (**B9** participant averages in `participant_averaged.csv`
+    and **C4** test–retest *r*), experimenter tracking (**B11**), prior-IAT tracking (**B12**), and
+    per-stimulus / per-block diagnostics (`item_stats.csv` with **A8** flags, `block_stats.csv`,
+    and `report.txt`).
 
-## Design
-
-Seven blocks, 180 trials, about four and a half minutes. Blocks 1 and 2 practise the two dimensions
-separately; blocks 3 and 4 pair them in the compatible arrangement; blocks 5 to 7 repeat with left and
-right reversed. Participant IDs starting with T run the compatible pairing first, F the incompatible,
-alternating to counterbalance order effects.
-
-Blocks 1, 2 and 5 show a red X and require the correct key. Blocks 3, 4, 6 and 7 advance on error.
-Both rules are recorded trial by trial, so scoring follows the data rather than the current config.
-
-## Timing
-
-Response time starts at the frame on which the stimulus actually appeared, taken from the value
-returned by `win.flip()`. The nominal 0.3 s inter-stimulus delay is used only to schedule presentation;
-measuring against it would introduce a systematic offset of tens of milliseconds. Keypress timestamps
-come from `getKeys` event times. Measured error is under 1 ms.
+---
 
 ## Usage
 
-```
-check.cmd    validate config, print the trial layout, open no window
-run.cmd      run a session; asks for participant ID
-score.cmd    score every csv under data/, write processed.csv
-edit.cmd     open config.yaml in Notepad
+```bash
+python run.py --check-only            # Validate config + Greenwald (2022) self-check (no window)
+python run.py --id T001               # 2-cell counterbalancing (T / F)
+python run.py --id TL001              # 4-cell counterbalancing (TL / TR / FL / FR)
+python run.py --id TL001 --session 2 --experimenter Alice --prior-iat 否
+python score.py                       # Score data/ -> processed.csv, item_stats.csv, block_stats.csv, report.txt
 ```
 
+On Windows, double-click `check.cmd`, `run.cmd`, `score.cmd`, or `edit.cmd`.
 Requirements: Windows 10+, Python 3.10–3.12, `pip install psychopy pyyaml`.
 
-Always run `check.cmd` after editing the configuration. It reports the offending block and line rather
-than letting a session run to completion with invalid settings.
-
-## Scoring
+## Development & Tests
 
 ```bash
-python score.py                      # whole data directory
-python score.py data/T001_xxx.csv    # one participant
+python tests/test_core.py
+python tests/test_regression.py
 ```
 
-Twelve steps of Greenwald et al. (2003) Table 4: blocks 3, 4, 6 and 7 only; trials above the latency
-ceiling and participants with too many fast trials removed; pooled standard deviations computed from
-correct trials; error trials replaced by the block mean plus 600 ms; the two differences standardised
-and averaged.
+Both test suites run without PsychoPy and verify block layouts, B1–B8 randomization and
+counterbalancing, A9 style parsing, D1/D3/D4 scoring accuracy, C2/C3/C4 metrics, and A8 diagnostics.
 
-Output is `processed.csv`, one row per participant, with D1, its two components, accuracy, share of
-fast trials, and the exclusion reason.
-
-## Notes
-
-- Chinese text requires a CJK font on the system; Microsoft YaHei and SimHei are probed in that order.
-- Do not edit `config.yaml` mid-session. It is read once at startup, and the stored config snapshot
-  would no longer describe what actually ran.
-- Do not open data files in Excel or WPS and save them; the encoding and date formats will change.
-- Error-rate exclusion is off by default. If your methods section declares it, set
-  `scoring.error_rate_exclude` to 0.10 or 0.20, otherwise the step is skipped.
-
-## Development
-
-```bash
-python tests/test_core.py        # config validation, block generation, scoring
-python run.py --check-only   # validate config only
-```
-
-Tests do not import PsychoPy. Timing accuracy is verified by injecting keypresses at fixed offsets;
-see section 9 of the design notes.
-
-## Attribution
+## Attribution & License
 
 This repository localises and adapts [ianhussey/IAT](https://github.com/ianhussey/IAT)
-(Ian Hussey, 2016); upstream files are preserved unmodified. The paradigm follows Greenwald, McGhee
-and Schwartz (1998), the block design follows the seven-block scheme published by the Institute of
-Psychology, Chinese Academy of Sciences, and scoring follows Greenwald, Nosek and Banaji (2003).
+(Ian Hussey, 2016); upstream files are preserved unmodified in [upstream/](upstream/).
+Paradigm, scoring, and best practices follow Greenwald, McGhee & Schwartz (1998), Greenwald,
+Nosek & Banaji (2003), and Greenwald et al. (2022).
 
-## License
-
-[GPLv3](LICENSE)
+Licensed under [GPLv3](LICENSE).
